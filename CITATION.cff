@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper and the software release."
+title: "Exact Branch-and-Cut via Single-Ray Metric Projection and Prefix-Lifted Mixing Cuts for Joint Chance-Constrained Network Design"
+authors:
+  - name: "[Author Name]"
+version: 1.0.0
+date-released: 2026-12-25
+license: MIT
+type: software
+keywords:
+  - joint chance constraints
+  - stochastic network design
+  - branch-and-cut
+  - Benders decomposition
+  - network design

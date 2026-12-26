@@ -1,0 +1,37 @@
+# CMake / native build output
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+build.ninja
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.pch
+
+# Local data and experiment outputs
+results*/
+data_jcc*/
+data_sndlib/
+data_jcc_pilot/
+
+# Python / editor state
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vscode/
+.idea/
+.env
+.venv/
+venv/
+
+# Temporary files
+*.tmp
+*.log
