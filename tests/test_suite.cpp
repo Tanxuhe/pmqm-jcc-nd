@@ -1,4 +1,5 @@
 #include "jcc/affinity.hpp"
+#include "jcc/master_solver.hpp"
 #include "jcc/flowmis_oracle.hpp"
 #include "jcc/graph_algs.hpp"
 #include "jcc/instance.hpp"
@@ -281,11 +282,122 @@ void test_pcore_affinity_1_2_4(){
     require(rejected,"--threads 6 was not rejected");
 }
 
+void test_checked_candidate_rejection(){
+    for(const auto file:{"threshold.jcc","integer_units.jcc"}) {
+        const auto instance=Instance::load_from_file(std::filesystem::path(JCC_DATA_DIR)/file);
+        for(int mode=0;mode<6;++mode){
+            Config c;c.threads=mode==0?4:1;c.time_limit_s=15;
+            c.method=mode<2?Method::par_mqm_full:mode==2?Method::luedtke_raw:
+                     mode==5?Method::def:Method::wouda24;
+            c.plain_def=mode==5;
+            c.conditional_mean=c.node_cuts=c.root_mqm_warmup=mode<2;
+            c.batch_cuts=mode==4;
+            c.two_term=mode==1;
+            const auto result=MasterSolver(instance,c).solve();
+            const auto tag=std::string(file)+" mode "+std::to_string(mode);
+            require(result.error.empty()&&result.has_incumbent&&std::abs(result.incumbent-13)<1e-6,
+                    tag+" wrong solution "+result.error);
+            require(result.open_arcs==5,tag+" wrong design");
+            if(mode!=5)require(result.fallback_cuts>0,tag+" fallback path not exercised");
+            else require(result.reduce==3,tag+" DEF must use default reductions");
+        }
+    }
+}
+
+void test_invalid_distribution(){
+    const auto base=Instance::load_from_file(std::filesystem::path(JCC_DATA_DIR)/"threshold.jcc");
+    for(int mode=0;mode<3;++mode){
+        auto inst=base;
+        if(mode==0)inst.alpha=1.0;
+        else if(mode==1)inst.alpha=std::numeric_limits<double>::quiet_NaN();
+        else {inst.probabilities[0]+=.01;inst.probabilities[1]-=.01;}
+        bool rejected=false;
+        try {inst.validate_and_build_indices();}catch(const std::runtime_error&){rejected=true;}
+        require(rejected,"invalid scenario distribution accepted");
+    }
+}
+
+void test_unresolved_is_not_a_cut(){
+    auto inst=Instance::load_from_file(std::filesystem::path(JCC_DATA_DIR)/"threshold.jcc");
+    inst.demand[0]=inst.demand[1]=100.0000005;
+    inst.validate_and_build_indices();
+    const std::vector<double> y={1,1,1,0,0};
+    const auto r=FlowMISOracle(inst).solve(y.data(),y.size(),0);
+    require(!r.resolved&&!r.feasible,"ambiguous tau must be unresolved");
+    Config c;c.threads=1;c.method=Method::par_mqm_full;
+    const auto result=MasterSolver(inst,c).solve();
+    require(!result.error.empty()&&result.unresolved>0&&result.fallback_cuts==0,
+            "unresolved candidate should abort without logical cut");
+}
+
+void test_chain_selection(){
+    RayData r;r.beta={1};r.gamma_all={10,8,6,2};r.order={0,1,2,3};r.gamma_q=2;
+    const double y[]={0},z[]={1,1,0,0};
+    for(int n=1;n<=3;++n){
+        std::vector<CutRow> rows;
+        separate_from_ray(r,y,1,z,4,3,true,true,rows,nullptr,n!=1,n==2);
+        const auto it=std::find_if(rows.begin(),rows.end(),[](const CutRow& row){return row.kind=="mixing";});
+        require(it!=rows.end()&&static_cast<int>(it->indices.size())==n+1,"unexpected chain length");
+        require(cut_violation(*it,y,1,z,4)==6,"chain changed anchor violation");
+    }
+    r.gamma_all={10,10-5e-8,6,2};
+    std::vector<CutRow> rows;
+    separate_from_ray(r,y,1,z,4,3,true,true,rows);
+    require(rows.size()==2&&rows.back().indices.size()==3,"near-tied prefix");
+    r.gamma_q=10;rows.clear();
+    separate_from_ray(r,y,1,z,4,0,true,true,rows);
+    require(rows.size()==1&&rows[0].kind=="quantile","zero risk should give quantile only");
+}
+
+// Independent enumeration using the combined capacity of the two parallel arcs.
+void test_enumerated_designs(){
+    std::mt19937 gen(5951);
+    for(int trial=0;trial<10;++trial) {
+        // Both commodities share a bottleneck with two parallel capacity modules.
+        auto inst=make_graph(5,{{0,2},{1,2},{2,3},{2,3},{3,4}},{{0,4,1},{1,4,1}});
+        inst.alpha=.25;inst.n_scenarios=8;inst.probabilities.assign(8,.125);
+        inst.demand.clear();
+        std::vector<int> loads;
+        for(int s=0;s<8;++s){
+            const int u=1+gen()%5,v=1+gen()%5;
+            inst.demand.push_back(u);inst.demand.push_back(v);loads.push_back(u+v);
+        }
+        for(auto& a:inst.arcs){a.capacity=12;a.fixed_cost=1+gen()%10;}
+        inst.arcs[2].capacity=3+gen()%6;inst.arcs[3].capacity=7+gen()%4;
+        inst.validate_and_build_indices();
+        double opt=1e10;
+        for(int mask=0;mask<32;++mask){
+            if((mask&19)!=19)continue;
+            double cap=0,cost=0;
+            for(int a=0;a<5;++a)if(mask&(1<<a)){
+                cost+=inst.arcs[a].fixed_cost;
+                if(a==2||a==3)cap+=inst.arcs[a].capacity;
+            }
+            if(std::count_if(loads.begin(),loads.end(),[&](int d){return d>cap;})<=2)
+                opt=std::min(opt,cost);
+        }
+        for(int mode=0;mode<5;++mode){
+            Config c;c.threads=1;c.time_limit_s=10;c.strict_gap=true;
+            c.method=mode<2?Method::par_mqm_full:mode==2?Method::luedtke_raw:Method::wouda24;
+            c.conditional_mean=c.node_cuts=c.root_mqm_warmup=mode<2;
+            c.batch_cuts=mode==4;c.two_term=mode==1;c.prefix_lifting=mode!=2;
+            auto r=MasterSolver(inst,c).solve();
+            require(r.status_code==CPXMIP_OPTIMAL&&r.error.empty()&&std::abs(r.incumbent-opt)<1e-7,
+                    "Mismatch against 32-design enumeration");
+        }
+    }
+}
+
 }  // namespace
 
 int main(){
     struct Test{const char* name;void(*run)();};
-    const std::array<Test,8> tests{{
+    const std::array<Test,13> tests{{
+        {"test_enumerated_designs",test_enumerated_designs},
+        {"test_checked_candidate_rejection",test_checked_candidate_rejection},
+        {"test_invalid_distribution",test_invalid_distribution},
+        {"test_unresolved_is_not_a_cut",test_unresolved_is_not_a_cut},
+        {"test_chain_selection",test_chain_selection},
         {"test_dijkstra_exact",test_dijkstra_exact},
         {"test_dinic_mincut",test_dinic_mincut},
         {"test_dinic_tiny_capacity_4thread_guard",test_dinic_tiny_capacity_4thread_guard},

@@ -13,7 +13,6 @@ FlowMISOracle::FlowMISOracle(const Instance& instance)
       slack_begin_(x_count_),tau_index_(x_count_+static_cast<int>(instance.commodities.size())),
       source_rows_(instance.commodities.size()),capacity_rows_(instance.arcs.size()),
       dual_buffer_(std::max(instance.arcs.size(),instance.commodities.size())),
-      primal_buffer_(static_cast<std::size_t>(x_count_+static_cast<int>(instance.commodities.size())+1)),
       rhs_buffer_(instance.commodities.size()+instance.arcs.size()),
       rhs_index_buffer_(instance.commodities.size()+instance.arcs.size()) {
     build_model();
@@ -33,6 +32,8 @@ void FlowMISOracle::build_model() {
     check_cpx(CPXXsetintparam(env_.get(),CPXPARAM_LPMethod,CPX_ALG_DUAL),env_.get(),"FlowMIS dual simplex");
     check_cpx(CPXXsetintparam(env_.get(),CPXPARAM_ScreenOutput,CPX_OFF),env_.get(),"FlowMIS ScreenOutput");
     check_cpx(CPXXchgobjsen(env_.get(),problem_.get(),CPX_MIN),env_.get(),"FlowMIS objective sense");
+    check_cpx(CPXXsetdblparam(env_.get(),CPXPARAM_Simplex_Tolerances_Feasibility,1e-9),
+              env_.get(),"FlowMIS feasibility");
     const int ncols=x_count_+K+1;
     std::vector<double> obj(static_cast<std::size_t>(ncols),0.0);
     std::vector<double> lb(static_cast<std::size_t>(ncols),0.0);
@@ -97,7 +98,7 @@ void FlowMISOracle::build_model() {
     check_cpx(CPXXchgprobtype(env_.get(),problem_.get(),CPXPROB_LP),env_.get(),"FlowMIS LP problem type");
 }
 
-FlowMisResult FlowMISOracle::solve(const double* y,std::size_t y_count,int scenario,double time_limit_s) {
+FlowMisResult FlowMISOracle::solve(const double* y,std::size_t y_count,int scenario,double time_limit_s,bool single_scenario) {
     if(y_count!=instance_.arcs.size()||scenario<0||scenario>=instance_.n_scenarios)
         throw std::invalid_argument("FlowMIS input dimensions are invalid");
     const int K=static_cast<int>(instance_.commodities.size());
@@ -117,14 +118,23 @@ FlowMisResult FlowMISOracle::solve(const double* y,std::size_t y_count,int scena
     check_cpx(CPXXsetdblparam(env_.get(),CPXPARAM_TimeLimit,std::max(0.01,std::min(5.0,time_limit_s))),env_.get(),"FlowMIS LP time limit");
     check_cpx(CPXXdualopt(env_.get(),problem_.get()),env_.get(),"FlowMIS CPXXdualopt");
     const int status=CPXXgetstat(env_.get(),problem_.get());
-    if(status!=CPX_STAT_OPTIMAL&&status!=CPX_STAT_OPTIMAL_INFEAS) {
+    if(status!=CPX_STAT_OPTIMAL) {
         return FlowMisResult{false,false,0.0,{},{},{},{}};
     }
-    check_cpx(CPXXgetx(env_.get(),problem_.get(),primal_buffer_.data(),0,tau_index_),env_.get(),"FlowMIS CPXXgetx");
-    const double tau=primal_buffer_[static_cast<std::size_t>(tau_index_)];
-    FlowMisResult result;result.resolved=true;result.tau=tau;
-    if(tau<=1e-7){result.feasible=true;return result;}
-    if(tau<=1e-6){result.resolved=false;return result;}
+    // Read only tau. Check the unscaled primal residual before declaring feasible.
+    double tau=0.0;
+    check_cpx(CPXXgetx(env_.get(),problem_.get(),&tau,tau_index_,tau_index_),env_.get(),"FlowMIS tau");
+    FlowMisResult result;result.tau=tau;
+    if(!std::isfinite(tau)||tau < -1e-8)return result;
+    if(tau<=1e-9) {
+        double residual=0.0;
+        check_cpx(CPXXgetdblquality(env_.get(),problem_.get(),&residual,CPX_MAX_PRIMAL_INFEAS),
+                  env_.get(),"FlowMIS primal residual");
+        if(std::isfinite(residual)&&residual>=0.0&&residual<=1e-7)
+            result.feasible=result.resolved=true;
+        return result;
+    }
+    if(tau<=1e-6)return result;
     result.feasible=false;result.pi.resize(static_cast<std::size_t>(A));result.beta.resize(static_cast<std::size_t>(A));
     result.gamma_raw.resize(static_cast<std::size_t>(instance_.n_scenarios));
     result.gamma_metric.resize(static_cast<std::size_t>(instance_.n_scenarios));
@@ -132,17 +142,19 @@ FlowMisResult FlowMISOracle::solve(const double* y,std::size_t y_count,int scena
     const std::vector<double> source_dual(dual_buffer_.begin(),dual_buffer_.begin()+K);
     check_cpx(CPXXgetpi(env_.get(),problem_.get(),dual_buffer_.data(),capacity_rows_.front(),capacity_rows_.back()),env_.get(),"FlowMIS capacity CPXXgetpi");
     for(int a=0;a<A;++a) {
+        if(!std::isfinite(dual_buffer_[a]))throw std::runtime_error("Nonfinite dual");
         const double pi=std::max(0.0,-dual_buffer_[static_cast<std::size_t>(a)]);
         result.pi[static_cast<std::size_t>(a)]=pi;
         result.beta[static_cast<std::size_t>(a)]=instance_.arcs[static_cast<std::size_t>(a)].capacity*pi;
     }
     const auto& shortest=dijkstra_.run(result.pi);
-    for(int s=0;s<instance_.n_scenarios;++s) {
+    for(int s=single_scenario?scenario:0;s<(single_scenario?scenario+1:instance_.n_scenarios);++s) {
         double raw=0.0;double metric=0.0;
         for(int k=0;k<K;++k) {
             raw+=instance_.d(s,k)*source_dual[static_cast<std::size_t>(k)];
             metric+=instance_.d(s,k)*shortest[static_cast<std::size_t>(k)];
         }
+        if(!std::isfinite(raw)||!std::isfinite(metric))throw std::runtime_error("Nonfinite projection");
         result.gamma_raw[static_cast<std::size_t>(s)]=raw;
         result.gamma_metric[static_cast<std::size_t>(s)]=metric;
     }
@@ -152,12 +164,19 @@ FlowMisResult FlowMISOracle::solve(const double* y,std::size_t y_count,int scena
     const double dual_gap=result.gamma_raw[static_cast<std::size_t>(dot_scenario)]-beta_y;
     if(std::abs(dual_gap-tau)>1e-4*(1.0+tau))
         throw std::runtime_error("FlowMIS raw-dual strong-duality assertion failed");
-    for(int s=0;s<instance_.n_scenarios;++s) {
+    for(int s=single_scenario?scenario:0;s<(single_scenario?scenario+1:instance_.n_scenarios);++s) {
         const double raw=result.gamma_raw[static_cast<std::size_t>(s)];
         const double metric=result.gamma_metric[static_cast<std::size_t>(s)];
         if(metric<raw-1e-6*(1.0+std::abs(raw)))
             throw std::runtime_error("Metric projection failed to dominate raw gamma");
+        // Zero is also a valid lower bound. Never exceed the checked metric RHS.
+        result.gamma_raw[static_cast<std::size_t>(s)]=std::clamp(raw,0.0,metric);
     }
+    // A large primal slack alone must never justify a combinatorial exclusion.
+    const double g=result.gamma_metric[static_cast<std::size_t>(scenario)];
+    const double guard=64*std::numeric_limits<double>::epsilon()*(A+K+instance_.n_nodes)*
+                       (1+std::abs(g)+std::abs(beta_y));
+    result.resolved=std::isfinite(beta_y) && g-beta_y>std::max(1e-7,guard);
     return result;
 }
 

@@ -1,13 +1,6 @@
 """Shared native SNDlib parser and calibration helpers used by formal exporters."""
 from __future__ import annotations
 
-import sys as _sys
-from pathlib import Path as _Path
-_REPO_ROOT = _Path(__file__).resolve().parents[2]
-for _entry in (_REPO_ROOT, _REPO_ROOT / "scripts" / "export", _REPO_ROOT / "scripts" / "experiments", _REPO_ROOT / "scripts" / "analysis", _REPO_ROOT / "scripts" / "audit"):
-    if str(_entry) not in _sys.path:
-        _sys.path.insert(0, str(_entry))
-
 import hashlib
 import re
 from dataclasses import dataclass
@@ -17,7 +10,7 @@ import numpy as np
 from scipy.optimize import linprog
 from scipy.sparse import coo_matrix
 
-from scripts.export.canad_loader import Arc, Commodity, Instance
+from canad_loader import Arc, Commodity, Instance
 
 NETWORKS = {
     "polska": {"file": "polska.txt", "scenarios": 512, "expected": (12, 18, 66)},
@@ -82,7 +75,7 @@ def parse_network(path: Path, name: str) -> SndNetwork:
     node_index = {node: index for index, node in enumerate(node_names)}
     embedded_link = re.search(r"LINK_MODEL\s*[:=]\s*([A-Z_]+)", text, re.IGNORECASE)
     embedded_demand = re.search(r"DEMAND_MODEL\s*[:=]\s*([A-Z_]+)", text, re.IGNORECASE)
-    link_model = embedded_link.group(1).upper() if embedded_link else "UNDIRECTED_ASSUMED_BY_PILOT"
+    link_model = embedded_link.group(1).upper() if embedded_link else "UNDIRECTED_ASSUMED"
     demand_model = embedded_demand.group(1).upper() if embedded_demand else "ONE_DIRECTED_ROW_PER_NATIVE_DEMAND"
     undirected = not embedded_link or link_model in ("UNDIRECTED", "BIDIRECTED")
     arcs: list[Arc] = []

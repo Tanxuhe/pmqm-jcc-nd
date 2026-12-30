@@ -27,7 +27,7 @@ Instance Instance::load_from_file(const std::filesystem::path& path) {
         throw std::runtime_error("Invalid JCC_V1 header fields: " + path.string());
     }
     if (instance.n_nodes <= 1 || n_arcs <= 0 || n_commodities <= 0 ||
-        instance.n_scenarios <= 0 || instance.alpha < 0.0 || instance.alpha > 1.0) {
+        instance.n_scenarios <= 0 || instance.alpha < 0.0 || instance.alpha >= 1.0) {
         throw std::runtime_error("Invalid JCC_V1 dimensions or alpha: " + path.string());
     }
     auto expect_section = [&input](const char* expected) {
@@ -104,9 +104,13 @@ void Instance::validate_and_build_indices() {
         demand.size() != static_cast<std::size_t>(n_scenarios) * static_cast<std::size_t>(K)) {
         throw std::runtime_error("JCC_V1 scenario matrix dimensions are invalid");
     }
+    if (!std::isfinite(alpha) || alpha<0 || alpha>=1 || n_scenarios<1)
+        throw std::runtime_error("Require finite 0 <= alpha < 1 and positive scenario count");
     double probability_sum = 0.0;
     for (const double p : probabilities) {
         if (!std::isfinite(p) || p <= 0.0) throw std::runtime_error("Scenario probabilities must be positive");
+        if (std::abs(p*n_scenarios-1.0)>1e-10)
+            throw std::runtime_error("Cardinality budget requires equal scenario probabilities");
         probability_sum += p;
     }
     if (std::abs(probability_sum - 1.0) > 1e-9) {
@@ -131,6 +135,7 @@ void Instance::validate_and_build_indices() {
     }
     k_alpha = static_cast<int>(std::floor(alpha * static_cast<double>(n_scenarios) + 1e-12));
 
+    if(k_alpha<0||k_alpha>=n_scenarios)throw std::runtime_error("Invalid cardinality budget");
     out_offsets.assign(static_cast<std::size_t>(n_nodes + 1), 0);
     in_offsets.assign(static_cast<std::size_t>(n_nodes + 1), 0);
     for (const Arc& arc : arcs) {

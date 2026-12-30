@@ -26,6 +26,8 @@ RayData make_ray(const Instance& instance,const std::vector<double>& pi,
     if(pi.size()!=instance.arcs.size()||gamma_all.size()!=static_cast<std::size_t>(instance.n_scenarios))
         throw std::invalid_argument("RayData dimensions do not match the instance");
     if(k_alpha<0||k_alpha>=instance.n_scenarios)throw std::invalid_argument("Ray quantile index is invalid");
+    for(double g : gamma_all)
+        if(!std::isfinite(g)||g<0.0)throw std::invalid_argument("Invalid projected demand");
     RayData ray;ray.beta.resize(pi.size());ray.gamma_all=gamma_all;ray.order.resize(gamma_all.size());ray.serial=serial;
     double norm2=0.0;
     for(std::size_t a=0;a<pi.size();++a) {
@@ -46,12 +48,12 @@ CutRow build_cut(const RayData& ray,const double* z,std::size_t z_count,int k_al
     CutRow cut;cut.rhs=rhs;cut.sense='G';cut.kind=kind;
     for(std::size_t a=0;a<ray.beta.size();++a) {
         const double coef=truncation?std::min(ray.beta[a],rhs):ray.beta[a];
-        if(coef>1e-12){cut.indices.push_back(static_cast<int>(a));cut.values.push_back(coef);}
+        if(coef>0.0){cut.indices.push_back(static_cast<int>(a));cut.values.push_back(coef);}
     }
     const int n_arcs=static_cast<int>(ray.beta.size());
     (void)k_alpha;(void)z_count;
     for(const auto& [scenario,coefficient]:z_terms) {
-        if(std::abs(coefficient)>1e-12){cut.indices.push_back(n_arcs+scenario);cut.values.push_back(coefficient);}
+        if(coefficient>0.0){cut.indices.push_back(n_arcs+scenario);cut.values.push_back(coefficient);}
     }
     (void)z;
     return cut;
@@ -81,7 +83,7 @@ void keep_if_violated(CutRow cut,const double* y,std::size_t y_count,const doubl
 void separate_from_ray(const RayData& ray,const double* y,std::size_t y_count,
                        const double* z,std::size_t z_count,int k_alpha,
                        bool use_truncation,bool is_candidate,std::vector<CutRow>& out,
-                       SeparationStats* stats,bool prefix_lifting) {
+                       SeparationStats* stats,bool prefix_lifting,bool two_term) {
     if(y_count!=ray.beta.size()||z_count!=ray.gamma_all.size()||k_alpha<0||k_alpha>=static_cast<int>(z_count))
         throw std::invalid_argument("MQM separation vector dimensions are invalid");
     const std::size_t cut_begin=out.size();
@@ -132,6 +134,7 @@ void separate_from_ray(const RayData& ray,const double* y,std::size_t y_count,
                 if(group_gamma>gamma_star+1e-7)prefix.push_back(representative);
                 pos=next;
             }
+            if(two_term && prefix.size()>1)prefix.resize(1);
             lifted_chain.reserve(prefix.size()+chain.size());
             lifted_chain.insert(lifted_chain.end(),prefix.begin(),prefix.end());
             lifted_chain.insert(lifted_chain.end(),chain.begin(),chain.end());

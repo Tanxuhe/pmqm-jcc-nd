@@ -1,15 +1,14 @@
 cff-version: 1.2.0
-message: "If you use this software, please cite the paper and the software release."
-title: "Exact Branch-and-Cut via Single-Ray Metric Projection and Prefix-Lifted Mixing Cuts for Joint Chance-Constrained Network Design"
+message: "Please cite this software when using it in your research."
+title: "An Exact Branch-and-Cut Algorithm for Joint Chance-Constrained Multicommodity Network Design via Metric Projection and Quantile Strengthening"
 authors:
-  - name: "[Author Name]"
-version: 1.0.0
-date-released: 2026-12-25
+  - name: "PMQM-JCC-ND contributors"
+version: "2.0.0"
+date-released: 2026-12-30
 license: MIT
 type: software
 keywords:
   - joint chance constraints
-  - stochastic network design
+  - multicommodity network design
+  - metric projection
   - branch-and-cut
-  - Benders decomposition
-  - network design

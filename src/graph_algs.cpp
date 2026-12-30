@@ -80,7 +80,7 @@ const std::vector<double>& MultiOriginDijkstra::run(const double* arc_weights,st
                 const int arc_id=instance_.out_arcs[static_cast<std::size_t>(p)];
                 const Arc& arc=instance_.arcs[static_cast<std::size_t>(arc_id)];
                 const int next=arc.to;const double candidate=base+arc_weights[static_cast<std::size_t>(arc_id)];
-                if (candidate+1e-15<distance_[static_cast<std::size_t>(next)]) {
+                if (candidate<distance_[static_cast<std::size_t>(next)]) {
                     distance_[static_cast<std::size_t>(next)]=candidate;push_or_decrease(next);
                 }
             }

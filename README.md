@@ -1,81 +1,112 @@
-# PMQM-JCC-ND
+# PMQM-JCC-ND · v2.0
 
-Reference C++17 implementation and experiment scripts for **Exact Branch-and-Cut via Single-Ray Metric Projection and Prefix-Lifted Mixing Cuts for Joint Chance-Constrained Network Design**.
+**An Exact Branch-and-Cut Algorithm for Joint Chance-Constrained Multicommodity Network Design via Metric Projection and Quantile Strengthening**
 
-The solver models a two-stage, single-source directed network design problem with discrete demand scenarios, fixed arc-opening costs, and a joint chance constraint. Its branch-and-cut implementation uses a persistent Primal-FlowMIS LP oracle, one-ray metric projection across scenarios, Quantile and Mixing cuts, optional coefficient truncation, and a candidate-only prefix-lifted Mixing separator.
+Choose a minimum-cost set of directed arcs that can route all commodities simultaneously in enough demand scenarios. The input uses equally probable scenarios. For S scenarios, at most floor(αS + 10⁻¹²) may be discarded.
 
-## Repository layout
+The master problem strengthens its initial relaxation with a conditional mean and node quantiles. A FlowMIS oracle checks active scenarios. Shortest paths on nonnegative arc prices strengthen directional bounds before quantile and mixing separation. A confirmed infeasible candidate can trigger a monotonicity cut when numerical filtering loses every ordinary cut. The solver reports unresolved separation explicitly. The companion archive provides the assumptions and theoretical discussion in `docs/THEORY.md`.
 
-- `src/`, `include/jcc/`: C++17 solver and CPLEX Callable Library interface.
-- `tests/`: the unchanged 8-test C++ suite plus its small `r04_7_S32.jcc` test fixture.
-- `scripts/export/`: official batch exporters and small shared parsing helpers.
-- `scripts/experiments/`: Batch 1, 2, 3A and 3B experiment runners.
-- `scripts/analysis/`: batch summarizers and paper figure generator.
-- `scripts/audit/`: Abilene truth audit, frozen-binary L4 audit runner, and the separate fixed-DEF forensic source.
+## Build and test
 
-The experiment output package is the sibling directory `../pmqm-jcc-nd-results/`. It contains the raw runs, `.jcc` instances, paper CSVs, summary documents and final figures. This code repository intentionally excludes solver binaries, CPLEX libraries, generated scenario data, and result directories.
+Use 64-bit Windows, Visual Studio 2022 with the C++ workload, an AVX2 CPU, CMake 3.20 or later with the VS 2022 generator, and a licensed IBM ILOG CPLEX Optimization Studio 22.2 installation with the C API and `cplex2220.dll`. The original host exposed physical P cores on logical processors 0, 2, 4 and 6. The solver validates masks 0x01, 0x05 and 0x55 for 1, 2 and 4 threads. Incompatible processor layouts or restricted process masks can fail the affinity check.
 
-## Dependencies
+From the repository root in PowerShell, set `CPLEX_STUDIO_DIR` to your local Studio installation root. CMake reads this environment variable directly or accepts the explicit cache option shown here.
 
-- Windows x64, CMake 3.20 or newer, Visual Studio 2022 Build Tools with MSVC, and Ninja (or another CMake generator supported by MSVC).
-- IBM ILOG CPLEX Optimization Studio 22.2, installed separately with a valid local license. CPLEX is not included in this repository.
-- Python 3.10 or newer for experiment/export/analysis scripts; Python packages are listed in `requirements.txt`.
-- Set `CPLEX_STUDIO_DIR` to the local CPLEX Studio root, or pass it to CMake as `-DCPLEX_STUDIO_DIR=...`.
+~~~powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 "-DCPLEX_STUDIO_DIR=$env:CPLEX_STUDIO_DIR"
+cmake --build build --config Release --parallel 4
+ctest --test-dir build -C Release --output-on-failure -V
+~~~
 
-For exporters that need the original Canad `.dow` source directory, set `JCC_SOURCE_ROOT` to a local directory containing `data/R/`. For Batch 2 native SNDlib export, set `JCC_SNDLIB_DATA_ROOT` to a directory containing the native network `.txt` inputs. The Batch 2 calibration exporter also validates against the pilot JCC/audit source; set `JCC_PILOT_DATA_ROOT` and `JCC_PILOT_RESULTS_ROOT` when regenerating that export. These inputs are not downloaded automatically by the formal run scripts. The final `.jcc` instances and recorded κ values are already preserved in the sibling results package.
+Expect a single registered CTest executable, `jcc_tests`, reporting **13/13 tests passed**. The suite covers candidate rejection, distribution and uncertainty checks, chain selection, graph and separation routines, concurrency, core affinity and small-network enumeration. The three fixtures are in [tests/fixtures](tests/fixtures).
 
-## Build
+The Python scripts were exercised with Python 3.13.18 and the versions in [requirements.txt](requirements.txt). Python uses SciPy's HiGHS interface. The C++ executable links to the CPLEX C API. Microsoft YaHei or another supported CJK font is needed to render the original Chinese comparison figure.
 
-From the repository root in PowerShell:
+~~~powershell
+python -m pip install -r requirements.txt
+$P = "../pmqm-jcc-nd-v2-results"
+$D = "$P/instances"
+$A = "../paper-audit"
+python -B scripts/audit/verify_release.py $P
+~~~
 
-```powershell
-$env:CPLEX_STUDIO_DIR = "<local CPLEX Studio 22.2 root>"
-cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/release --config Release --target jcc_solver jcc_tests
-```
+Use a sibling directory named `pmqm-jcc-nd-v2-results` for the v2.0 archive. For a different location, change `$P` above and set `$env:JCC_INSTANCES` to the absolute path of its instances folder. Use new output directories outside both release trees.
 
-The build uses C++17 and MSVC `/W4`, `/EHsc`, `/O2`, `/arch:AVX2`, and `/MD`. CMake locates `cplex2220.lib` and the 22.2 runtime DLL below `CPLEX_STUDIO_DIR`; it does not contain a machine-specific CPLEX path.
+## Run a single configuration
 
-## Tests
+The [arm definitions](scripts/experiments/revision.py) set every paper switch explicitly. The [single-run command](scripts/experiments/one.py) saves the solver output, raw y and z, console log and independent verification in the chosen directory. Append `--show` to print the native solver options without executing a job.
 
-Run the complete unit suite from the repository root:
+~~~powershell
+$I = "$D/batch2_sndlib_19/abilene_S128.jcc"
+python -B scripts/experiments/one.py pmqm $I ../runs-example --threads 4 --limit 900
+python -B scripts/experiments/one.py batch $I ../runs-preview --show
+~~~
 
-```powershell
-.\build\release\jcc_tests.exe
-```
-
-The suite reports eight named checks: exact Dijkstra; Dinic max-flow/min-cut; tiny `1e-13` capacity and four-thread guard; FlowMIS duality/Metric dominance; Mixing versus brute force; prefix-lift validity/dominance; ray-pool four-thread concurrency; and 1/2/4 P-core affinity mapping.
-
-## Solver methods
-
-`<case.jcc>` is a `JCC_V1` instance. Examples below show the five methods used in the paper. Append `--threads 4 --timelimit 900` for the standard full experiment setting.
-
-```powershell
-$case = "<case.jcc>"
-.\build\release\jcc_solver.exe --input $case --method def
-.\build\release\jcc_solver.exe --input $case --method def_benders
-.\build\release\jcc_solver.exe --input $case --method wouda24 --forcing none --relax-depth -1
-.\build\release\jcc_solver.exe --input $case --method luedtke_raw --forcing none --relax-depth -1 --conditional-mean 0 --root-mqm-warmup 0 --ray-pool 0 --truncation 0 --node-cuts 0 --prefix-lifting 0
-.\build\release\jcc_solver.exe --input $case --method par_mqm_full --forcing none --relax-depth -1 --conditional-mean 1 --root-mqm-warmup 1 --ray-pool 0 --truncation 1 --node-cuts 1 --prefix-lifting 1
-```
-
-The normal solver target is `jcc_solver`; the extra forensic C++ file under `scripts/audit/` is a separate diagnostic source and is not compiled into that target.
-
-## Reproducing the paper tables
-
-The precomputed package `../pmqm-jcc-nd-results/` is the source for the paper’s recorded tables and figures. Its `tables_csv/` directory has the final clean exports; `raw_runs/` preserves the result JSON and source CSVs; `instances/` contains the exact `.jcc` inputs used by the formal runs. The package README maps each directory to Tables 2–6B and Figures 1–3.
-
-To rerun solver arms, stage the needed `.jcc` files from the results package into the ignored `data_jcc_batch1/`, `data_jcc_batch2_sndlib/`, `data_jcc_batch3_dense/`, and `data_jcc_batch3b/` directories at this repository root. Configure CPLEX, build `jcc_solver`, then use the matching runner:
-
-| Paper output | Runner | Summarizer/plotter |
+| Arm | Native method | Settings or role |
 |---|---|---|
-| Table 2, Canad-R | `python scripts/experiments/run_batch1_canadr.py` | `python scripts/analysis/summarize_batch1.py` |
-| Table 3, SNDlib | `python scripts/experiments/run_batch2_sndlib.py` | `python scripts/analysis/summarize_batch2.py` |
-| Table 4, dense cases | `python scripts/experiments/run_batch3a_dense.py` and `python scripts/experiments/run_batch3a_autobenders.py` | `python scripts/analysis/summarize_batch3a.py` |
-| Tables 5, 6A/6B and Figures 1–3 | `python scripts/experiments/run_batch3b_experiments.py` | `python scripts/analysis/summarize_batch3b.py`, then `python scripts/analysis/plot_paper_figures.py` |
+| pmqm | par_mqm_full | Conditional mean, node cuts, one warm-up, metric, truncation and full prefix |
+| mix | luedtke_raw | Raw mixing baseline without prefix lifting |
+| batch | wouda24 | All active scenarios, batch rejection |
+| first | wouda24 | Stop at the first rejecting scenario cut |
+| plain | def | Direct model without the extra arc-demand rows |
+| enhanced | def | Enhanced direct model |
+| auto | def_benders | Enhanced direct model with CPLEX FULL Benders |
+| strict | par_mqm_full | PMQM with zero relative and absolute optimality tolerances |
+| single | par_mqm_full | PMQM with one term |
+| two | par_mqm_full | PMQM with the top and target terms |
+| raw_prefix | luedtke_raw | Raw mixing with the prefix rule |
+| metric | par_mqm_full | Metric and prefix without truncation or root enhancements |
+| metric_trunc | par_mqm_full | Metric, prefix and truncation without root enhancements |
+| root00, root10, root01, root11 | par_mqm_full | Initial LP only. Bits select conditional mean and node cuts in that order |
 
-Exporters are under `scripts/export/`. The CPLEX executable and runtime must be built/installed locally; no solver binaries or licensed files are tracked here.
+Print the exact CLI for each arm, or use the native example below. The native command only writes solver files. Use the Python wrapper for automatic validation. The two Wouda arms implement the paper's separation strategies in C++ on the same CPLEX platform.
 
-## Published-data caveats
+~~~powershell
+$arms = "pmqm mix batch first plain enhanced auto strict single two raw_prefix metric metric_trunc root00 root10 root01 root11".Split(" ")
+foreach ($arm in $arms) {
+    python -B scripts/experiments/one.py $arm $I ../runs-preview --show
+}
+.\build\Release\jcc_solver.exe --input $I --method par_mqm_full --threads 4 --timelimit 900 --forcing none --relax-depth -1 --conditional-mean 1 --node-cuts 1 --root-mqm-warmup 1 --root-only 0 --ray-pool 0 --prefix-lifting 1 --two-term 0 --batch-cuts 0 --truncation 1 --plain-def 0 --strict-gap 0 --json-out example.json --dump-sol design.json
+~~~
 
-The results package preserves the two Abilene Auto-Benders objective mismatches (S128 and S256) as raw observations, while excluding them from certified-optimum counts. It also records the fixed-design DEF OFF/FULL feasibility checks and the HiGHS scenario audit. Dense classic DEF and other time-limit, memory-limit, and skipped-size-cap statuses remain explicit in the tables.
+## Reproduce the paper tables from the archive
+
+These commands use archived records and the packaged input tree. The statistics do not require a CPLEX installation. Keep Python assertions enabled. Run them in order from this repository.
+
+~~~powershell
+python -B scripts/audit/final_audit.py $P $A
+python -B scripts/analysis/revision_root.py "$P/core_844_runs" $A
+python -B scripts/analysis/supplement_analysis.py "$P/supplement_runs" "$P/core_844_runs" $D $A
+python -B scripts/analysis/paired_analysis.py $P $A
+python -B scripts/analysis/plot_supplement.py $A $A
+~~~
+
+Compare the nine CSV outputs against `tables_csv/`. All published SVG and PNG figures are under `figures/`. Font and renderer choices can affect the files. The analysis scripts target the fixed paper design, including its network sets and original exception records.
+
+To regenerate scenario rows from the archived topology, costs, calibrated capacities and base demands, run the following optional export into a new folder. It uses the stored draw count for nested cases and enforces exact serialization for 94 stochastic inputs. Three gate fixtures are copied unchanged. The export utilities also include native Canad and SNDlib parsers.
+
+~~~powershell
+python -B scripts/export/export_v2.py $D ../data_jcc_replay
+python -B scripts/audit/verify_release.py $P --recheck supplement
+~~~
+
+Choose `--recheck main` or `--recheck all` for a longer LP replay. Every saved design is rounded, checked for budget and cost, and tested in each retained scenario by fixed-design flow LPs with equality at every node, open-arc capacities and nonnegative flow. The residual ceiling is 10⁻⁷. This verifies primal feasibility. It does not certify a lower bound.
+
+## Start a separate solver campaign
+
+The original solver SHA-256 is `29ed948e40ed5b31c062074a901992a0fbcda978e855e2b85ede73b2f6d90baf`. The release distributes sources and reference hashes. A fresh build can differ at the binary level. Keep its output separate from the published archive.
+
+~~~powershell
+python -B -u scripts/experiments/revision.py ../runs-gate --gate-only
+python -B -u scripts/experiments/revision.py ../runs-core
+$H = (Get-FileHash ./build/Release/jcc_solver.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+python -B -u scripts/experiments/supplement.py ../runs-supplement --core ../runs-core --data $D --expected $H
+~~~
+
+The full campaign contains 844 jobs including its own gates. The supplement requires a completed main campaign with the same binary, runtime and launcher sources. It reuses six 4-thread records and adds 50 jobs. Run campaigns serially. Create an empty `PAUSE` file in the active output directory to stop after a job. Remove it and repeat the same command to resume after checking that the previous process has exited. A manifest mismatch requires a separate destination.
+
+The regular limits are 900 solver seconds plus a 90-second watchdog, relative gap 10⁻⁴, absolute gap 10⁻⁶ and integrality tolerance 10⁻⁹. Gates use 90 solver seconds. Status 101 denotes solver optimality and 102 optimality within tolerance. Status 107 denotes a time limit with an incumbent. Retain all unresolved rows and check bounds against verified feasible costs before drawing conclusions.
+
+## Citation and licensing
+
+Use [CITATION.cff](CITATION.cff) for software metadata. The code is distributed under the [MIT License](LICENSE). IBM CPLEX and external benchmark sources retain their own licensing terms.

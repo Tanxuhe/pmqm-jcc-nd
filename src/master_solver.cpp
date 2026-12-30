@@ -82,7 +82,7 @@ std::string status_label(CPXCENVptr env,CPXCLPptr lp) {
 
 bool has_mip_incumbent_status(int stat) {
     return stat==CPXMIP_OPTIMAL||stat==CPXMIP_OPTIMAL_TOL||stat==CPXMIP_TIME_LIM_FEAS||
-           stat==CPXMIP_ABORT_FEAS||stat==CPXMIP_SOL_LIM||stat==CPXMIP_OPTIMAL_INFEAS;
+           stat==CPXMIP_ABORT_FEAS||stat==CPXMIP_SOL_LIM||stat==CPXMIP_MEM_LIM_FEAS;
 }
 
 bool is_full_method(Method method){return method==Method::luedtke_raw||method==Method::mqm_full||method==Method::par_mqm_full;}
@@ -194,7 +194,7 @@ void MasterSolver::build_deterministic_equivalent(CplexEnv& env,CplexProblem& pr
     for(int s=0;s<S;++s)ctype[static_cast<std::size_t>(A+s)]='B';
     ub.reserve(static_cast<std::size_t>(ncols));
     for(int s=0;s<S;++s)for(int a=0;a<A;++a)for(int k=0;k<K;++k)
-        ub.push_back(instance_.arc_allowed(a,k)?instance_.d(s,k):0.0);
+        ub.push_back(instance_.arc_allowed(a,k)?(config_.plain_def?CPX_INFBOUND:instance_.d(s,k)):0.0);
     check_cpx(CPXXnewcols(env.get(),problem.get(),ncols,obj.data(),lb.data(),ub.data(),ctype.data(),nullptr),env.get(),"DEQ CPXXnewcols");
     auto xidx=[&](int s,int a,int k){return A+S+(s*A+a)*K+k;};
     auto zidx=[&](int s){return A+s;};
@@ -220,7 +220,7 @@ void MasterSolver::build_deterministic_equivalent(CplexEnv& env,CplexProblem& pr
         for(int a=0;a<A;++a){CutRow cap;cap.sense='L';cap.rhs=0.0;cap.kind="capacity";
             for(int k=0;k<K;++k)if(instance_.arc_allowed(a,k)){cap.indices.push_back(xidx(s,a,k));cap.values.push_back(1.0);}
             cap.indices.push_back(a);cap.values.push_back(-instance_.arcs[static_cast<std::size_t>(a)].capacity);rows.add(cap);
-            for(int k=0;k<K;++k)if(instance_.arc_allowed(a,k)){
+            if(!config_.plain_def)for(int k=0;k<K;++k)if(instance_.arc_allowed(a,k)){
                 const double d=instance_.d(s,k);rows.add(CutRow{{xidx(s,a,k),zidx(s)},{1.0,d},d,'L',"strong"});
             }
         }
@@ -234,6 +234,8 @@ double MasterSolver::solve_root_lp(CplexEnv& env,const std::vector<CutRow>& extr
     check_cpx(CPXXsetintparam(env.get(),CPXPARAM_Threads,1),env.get(),"root LP threads");
     check_cpx(CPXXsetdblparam(env.get(),CPXPARAM_TimeLimit,time_limit_s),env.get(),"root LP timelimit");
     check_cpx(CPXXlpopt(env.get(),lp.get()),env.get(),"root LP optimization");
+    if(CPXXgetstat(env.get(),lp.get())!=CPX_STAT_OPTIMAL)
+        throw std::runtime_error("Initial LP did not reach optimality");
     double objective=0.0;check_cpx(CPXXgetobjval(env.get(),lp.get(),&objective),env.get(),"root LP objective");return objective;
 }
 
@@ -260,10 +262,13 @@ void MasterSolver::root_mqm_warmup() {
     check_cpx(CPXXsetdblparam(env.get(),CPXPARAM_TimeLimit,8.0),env.get(),"root MQM limit");
     FlowMISOracle oracle(instance_);const auto dbar=conditional_demands();std::vector<double> point(static_cast<std::size_t>(layout_.n_columns));
     const std::size_t forcing_cap=std::min<std::size_t>(250,2U*instance_.arcs.size());std::size_t dynamic_added=0,mincut_added=0;
-    for(int iteration=0;iteration<15;++iteration){
+    // Single round, matching the observed historical behavior. Each root LP has
+    // a per-call limit. Never publish a nonoptimal LP objective as a bound.
+    {
         check_cpx(CPXXlpopt(env.get(),lp.get()),env.get(),"root MQM CPXXlpopt");
+        if(CPXXgetstat(env.get(),lp.get())!=CPX_STAT_OPTIMAL)throw std::runtime_error("Root LP not optimal");
         double before=0.0;check_cpx(CPXXgetobjval(env.get(),lp.get(),&before),env.get(),"root MQM obj");
-        if(iteration==0)root_lp_base_=before;
+        root_lp_base_=before;
         check_cpx(CPXXgetx(env.get(),lp.get(),point.data(),0,layout_.n_columns-1),env.get(),"root MQM point");
         const double* yptr=point.data()+layout_.y_begin;const double* zptr=point.data()+layout_.z_begin;
         std::vector<double> y(yptr,yptr+A),z(zptr,zptr+S);std::vector<CutRow> added;
@@ -291,6 +296,7 @@ void MasterSolver::root_mqm_warmup() {
         }
         if(!added.empty()){add_cuts(env.get(),lp.get(),added,false,nullptr);root_cuts_.insert(root_cuts_.end(),added.begin(),added.end());
             check_cpx(CPXXlpopt(env.get(),lp.get()),env.get(),"root forcing reopt");
+            if(CPXXgetstat(env.get(),lp.get())!=CPX_STAT_OPTIMAL)throw std::runtime_error("Root LP not optimal");
             check_cpx(CPXXgetobjval(env.get(),lp.get(),&before),env.get(),"root forcing reopt obj");
             check_cpx(CPXXgetx(env.get(),lp.get(),point.data(),0,layout_.n_columns-1),env.get(),"root forcing reopt point");
         }
@@ -302,7 +308,8 @@ void MasterSolver::root_mqm_warmup() {
         std::vector<CutRow> mqm;const int ncheck=std::min(3,S);
         for(int pos=0;pos<ncheck;++pos){const int s=order[static_cast<std::size_t>(pos)];const auto t=Clock::now();const FlowMisResult r=oracle.solve(ynow.data(),ynow.size(),s);
             counters_.flowmis_calls.fetch_add(1,std::memory_order_relaxed);counters_.total_flowmis_nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count()),std::memory_order_relaxed);
-            if(!r.resolved)continue;if(r.feasible)continue;
+            if(!r.resolved){++counters_.unresolved;continue;}
+            if(r.feasible)continue;
             const bool raw=config_.method==Method::luedtke_raw;const auto& gamma=raw?r.gamma_raw:r.gamma_metric;
             RayData ray=make_ray(instance_,r.pi,gamma,instance_.k_alpha,0);if(config_.ray_pool)ray_pool_.insert_ray(ray);
             std::vector<CutRow> cuts;separate_from_ray(ray,ynow.data(),ynow.size(),znow.data(),znow.size(),instance_.k_alpha,
@@ -310,10 +317,8 @@ void MasterSolver::root_mqm_warmup() {
         }
         if(!mqm.empty()){add_cuts(env.get(),lp.get(),mqm,false,nullptr);root_cuts_.insert(root_cuts_.end(),mqm.begin(),mqm.end());}
         check_cpx(CPXXlpopt(env.get(),lp.get()),env.get(),"root MQM reopt");
+        if(CPXXgetstat(env.get(),lp.get())!=CPX_STAT_OPTIMAL)throw std::runtime_error("Root LP not optimal");
         double after=0.0;check_cpx(CPXXgetobjval(env.get(),lp.get(),&after),env.get(),"root MQM final obj");root_lp_final_=after;
-        if(added.empty()&&mqm.empty())break;
-        if((after-before)/std::max(1.0,std::abs(before))<1e-4)break;
-        double cplex_time=0.0;check_cpx(CPXXgettime(env.get(),&cplex_time),env.get(),"root MQM clock");if(cplex_time>8.0)break;
     }
     if(!root_cuts_.empty()) {
         const CPXDIM first=root_cut_start;
@@ -454,18 +459,20 @@ bool MasterSolver::check_graph_connectivity(CPXCALLBACKCONTEXTptr context,Callba
 }
 
 bool MasterSolver::process_ray(CPXCALLBACKCONTEXTptr context,CallbackState& state,const RayData& ray,
-    int scenario,const double* y,const double* z,bool candidate) {
+    int scenario,const double* y,const double* z,bool candidate,const double* original) {
     std::vector<CutRow> cuts;separate_from_ray(ray,y,instance_.arcs.size(),z,instance_.n_scenarios,instance_.k_alpha,
-                                               state.use_truncation,candidate,cuts,nullptr,state.use_prefix_lifting);
+                                               state.use_truncation,candidate,cuts,nullptr,state.use_prefix_lifting,config_.two_term);
     if(cuts.empty()){
         const double gamma=ray.gamma_all[static_cast<std::size_t>(scenario)];CutRow cut;cut.kind="metric_single_fallback";cut.sense='G';cut.rhs=gamma;
         for(std::size_t a=0;a<ray.beta.size();++a){const double coef=state.use_truncation?std::min(ray.beta[a],gamma):ray.beta[a];
-            if(coef>1e-12){cut.indices.push_back(static_cast<int>(a));cut.values.push_back(coef);}}
+            if(coef>0.0){cut.indices.push_back(static_cast<int>(a));cut.values.push_back(coef);}}
         cut.indices.push_back(static_cast<int>(ray.beta.size()+static_cast<std::size_t>(scenario)));cut.values.push_back(gamma);
         const double tolerance=candidate?1e-5:config_.relax_violation_tolerance;
         if(cut_violation(cut,y,ray.beta.size(),z,ray.gamma_all.size())>
            tolerance*(1.0+std::abs(cut.rhs)))cuts.push_back(std::move(cut));
     }
+    if(candidate)filter_weak_relaxation_cuts(cuts,original,ray.beta.size(),
+        original+state.z_begin,ray.gamma_all.size(),1e-5);
     if(!candidate)filter_weak_relaxation_cuts(cuts,y,ray.beta.size(),z,ray.gamma_all.size(),
                                                config_.relax_violation_tolerance);
     if(cuts.empty())return false;
@@ -485,15 +492,30 @@ bool MasterSolver::candidate_separation(CPXCALLBACKCONTEXTptr context,CallbackSt
     for(int a=0;a<A;++a)y_fixed[static_cast<std::size_t>(a)]=std::clamp(std::round(point[static_cast<std::size_t>(state.y_begin+a)]),0.0,1.0);
     for(int s=0;s<S;++s)z_fixed[static_cast<std::size_t>(s)]=std::clamp(std::round(point[static_cast<std::size_t>(state.z_begin+s)]),0.0,1.0);
     const double* y=y_fixed.data();const double* z=z_fixed.data();
+    if(std::accumulate(z_fixed.begin(),z_fixed.end(),0.0)>instance_.k_alpha)
+        throw std::runtime_error("Rounded candidate violates scenario budget");
+    for(int j=0;j<A+S;++j) {
+        const double v=point[static_cast<std::size_t>(j)];
+        if(!std::isfinite(v)||std::abs(v-(j<A?y[j]:z[j-A]))>1e-6)
+            throw std::runtime_error("Nonintegral callback point");
+    }
     if(abort_if_deadline(context,state,thread_id,"candidate point preparation"))return true;
     if(state.use_ray_pool){std::vector<CutRow> cuts;SeparationStats stat;
         trace_callback(thread_id,"candidate.ray_pool.begin");
         if(ray_pool_.screen_and_separate(y,static_cast<std::size_t>(A),z,static_cast<std::size_t>(S),instance_.k_alpha,
                                          state.use_truncation,true,cuts,&stat,state.use_prefix_lifting)){
-            trace_callback(thread_id,"candidate.ray_pool.cut",static_cast<int>(cuts.size()));
-            counters_.ray_pool_hits.fetch_add(1,std::memory_order_relaxed);counters_.mqm_q_cuts.fetch_add(stat.quantile_cuts,std::memory_order_relaxed);
-            counters_.mqm_mix_cuts.fetch_add(stat.mixing_cuts,std::memory_order_relaxed);counters_.compressed_cuts.fetch_add(stat.compressed_cuts,std::memory_order_relaxed);
-            RowMatrix rows;for(const auto& cut:cuts)rows.add(cut);if(rows.rhs.empty())CPXXcallbackabort(context);else rows.reject(state.env,context);return true;
+            filter_weak_relaxation_cuts(cuts,point.data(),A,point.data()+A,S,1e-5);
+            if(!cuts.empty()){
+                trace_callback(thread_id,"candidate.ray_pool.cut",static_cast<int>(cuts.size()));
+                ++counters_.ray_pool_hits;
+                RowMatrix rows;
+                for(const auto& cut:cuts) {
+                    rows.add(cut);
+                    if(cut.kind=="quantile")++counters_.mqm_q_cuts;
+                    if(cut.kind=="mixing")++counters_.mqm_mix_cuts;
+                }
+                rows.reject(state.env,context);return true;
+            }
         }
         trace_callback(thread_id,"candidate.ray_pool.done");
     }
@@ -503,28 +525,62 @@ bool MasterSolver::candidate_separation(CPXCALLBACKCONTEXTptr context,CallbackSt
     for(int s=0;s<S;++s)if(z[s]<0.5)active.push_back(s);
     std::stable_sort(active.begin(),active.end(),[&](int lhs,int rhs){return instance_.scenario_total_demand[static_cast<std::size_t>(lhs)]>instance_.scenario_total_demand[static_cast<std::size_t>(rhs)];});
     trace_callback(thread_id,"candidate.scenarios.begin",static_cast<int>(active.size()));
+    RowMatrix pending;
+    // Once infeasibility is certified, a quality filter may change the cut,
+    // but must never allow this candidate through.
+    const auto exclude_design=[&](int s) {
+        CutRow row;row.rhs=1.0;row.kind="capacity_monotonicity";
+        for(int a=0;a<A;++a)if(y[a]==0.0) {
+            row.indices.push_back(a);row.values.push_back(1.0);
+        }
+        row.indices.push_back(A+s);row.values.push_back(1.0);
+        if(!(cut_violation(row,point.data(),A,point.data()+A,S)>0.5))
+            throw std::runtime_error("Fallback does not separate original point");
+        pending.add(row);++counters_.fallback_cuts;
+    };
     for(const int s:active){
         if(abort_if_deadline(context,state,thread_id,"candidate scenario scan"))return true;
         const auto now=Clock::now();
         const double remain=std::max(0.01,std::chrono::duration<double>(state.deadline-now).count());
         trace_callback(thread_id,"candidate.flowmis.begin",s);
-        const auto t=Clock::now();const FlowMisResult r=oracle.solve(y,static_cast<std::size_t>(A),s,remain);
+        const auto t=Clock::now();const FlowMisResult r=oracle.solve(y,static_cast<std::size_t>(A),s,remain,config_.method==Method::wouda24);
         trace_callback(thread_id,"candidate.flowmis.end",s);
         counters_.flowmis_calls.fetch_add(1,std::memory_order_relaxed);counters_.total_flowmis_nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count()),std::memory_order_relaxed);
-        if(!r.resolved)throw std::runtime_error("FlowMIS unresolved at candidate");if(r.feasible)continue;
-        if(config_.method==Method::wouda24){
-            const double gamma=r.gamma_metric[static_cast<std::size_t>(s)];CutRow cut;cut.kind="wouda_metric";cut.sense='G';cut.rhs=gamma;
-            for(int a=0;a<A;++a)if(r.beta[static_cast<std::size_t>(a)]>1e-12){cut.indices.push_back(a);cut.values.push_back(r.beta[static_cast<std::size_t>(a)]);}
-            cut.indices.push_back(A+s);cut.values.push_back(gamma);
-            if(cut_violation(cut,y,static_cast<std::size_t>(A),z,static_cast<std::size_t>(S))<=
-               1e-5*(1.0+std::abs(gamma)))continue;
-            RowMatrix matrix;matrix.add(cut);matrix.reject(state.env,context);return true;
+        if(!r.resolved) {
+            ++counters_.unresolved;
+            if(!pending.rhs.empty()){pending.reject(state.env,context);return true;}
+            throw std::runtime_error("FlowMIS unresolved at candidate, scenario "+std::to_string(s)+
+                                     ", tau="+std::to_string(r.tau));
         }
-        const bool raw=config_.method==Method::luedtke_raw;
-        const auto& gamma=raw?r.gamma_raw:r.gamma_metric;RayData ray=make_ray(instance_,r.pi,gamma,instance_.k_alpha,0);
-        if(state.use_ray_pool)ray_pool_.insert_ray(ray);
-        if(process_ray(context,state,ray,s,y,z,true))return true;
+        if(r.feasible)continue;
+        if(config_.method==Method::wouda24) {
+            const double gamma=r.gamma_metric[s];
+            CutRow cut;cut.kind="wouda_metric";cut.rhs=gamma;
+            for(int a=0;a<A;++a)if(r.beta[a]>0.0) {
+                cut.indices.push_back(a);cut.values.push_back(r.beta[a]);
+            }
+            cut.indices.push_back(A+s);cut.values.push_back(gamma);
+            const double tol=1e-5*(1.0+gamma);
+            if(cut_violation(cut,y,A,z,S)>tol &&
+               cut_violation(cut,point.data(),A,point.data()+A,S)>tol) {
+                pending.add(cut);++counters_.scenario_cuts;
+            } else exclude_design(s);
+            if(config_.batch_cuts)continue;
+        } else {
+            ++counters_.rays;
+            for(int j=0;j<S;++j)if(r.gamma_metric[j]-r.gamma_raw[j]>1e-8*(1+r.gamma_metric[j])) {
+                ++counters_.metric_stronger;break;
+            }
+            const bool raw=config_.method==Method::luedtke_raw;
+            const auto& gamma=raw?r.gamma_raw:r.gamma_metric;
+            RayData ray=make_ray(instance_,r.pi,gamma,instance_.k_alpha,0);
+            if(state.use_ray_pool)ray_pool_.insert_ray(ray);
+            if(process_ray(context,state,ray,s,y,z,true,point.data()))return true;
+            exclude_design(s);
+        }
+        pending.reject(state.env,context);return true;
     }
+    if(!pending.rhs.empty()){pending.reject(state.env,context);return true;}
     return false;
 }
 
@@ -575,7 +631,8 @@ bool MasterSolver::relaxation_separation(CPXCALLBACKCONTEXTptr context,CallbackS
     const auto t=Clock::now();const FlowMisResult r=oracle.solve(y,static_cast<std::size_t>(A),scenario,remain);
     trace_callback(thread_id,"relaxation.flowmis.end",scenario);
     counters_.flowmis_calls.fetch_add(1,std::memory_order_relaxed);counters_.total_flowmis_nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count()),std::memory_order_relaxed);
-    if(!r.resolved)throw std::runtime_error("FlowMIS unresolved at relaxation node");if(r.feasible)return false;
+    if(!r.resolved){++counters_.unresolved;return false;}
+    if(r.feasible)return false;
     const bool raw=config_.method==Method::luedtke_raw;const auto& gamma=raw?r.gamma_raw:r.gamma_metric;
     RayData ray=make_ray(instance_,r.pi,gamma,instance_.k_alpha,0);if(state.use_ray_pool)ray_pool_.insert_ray(ray);
     return process_ray(context,state,ray,scenario,y,z,false);
@@ -586,8 +643,28 @@ SolveResult MasterSolver::solve() {
     counters_.flowmis_calls.store(0);counters_.ray_pool_hits.store(0);counters_.mincut_cuts.store(0);
     counters_.forcing_rows_added.store(0);counters_.mqm_q_cuts.store(0);counters_.mqm_mix_cuts.store(0);
     counters_.compressed_cuts.store(0);counters_.callback_nanoseconds.store(0);counters_.total_flowmis_nanoseconds.store(0);
+    counters_.fallback_cuts=0;counters_.unresolved=0;counters_.scenario_cuts=0;
+    counters_.rays=0;counters_.metric_stronger=0;
+    const auto tolerances=[&](CplexEnv& env){
+        check_cpx(CPXXsetdblparam(env.get(),CPXPARAM_MIP_Tolerances_Integrality,1e-9),
+                  env.get(),"integrality tolerance");
+        if(config_.strict_gap) {
+            check_cpx(CPXXsetdblparam(env.get(),CPXPARAM_MIP_Tolerances_MIPGap,0.0),env.get(),"relative gap");
+            check_cpx(CPXXsetdblparam(env.get(),CPXPARAM_MIP_Tolerances_AbsMIPGap,0.0),env.get(),"absolute gap");
+        }
+    };
     const auto capture_final_solution=[&](SolveResult& result,CplexEnv& env,CplexProblem& problem){
-        if(config_.dump_sol.empty()||!result.has_incumbent)return;
+        result.cplex_version=CPXXversion(env.get());
+        result.status_code=CPXXgetstat(env.get(),problem.get());
+        check_cpx(CPXXgetintparam(env.get(),CPXPARAM_Preprocessing_Reduce,&result.reduce),env.get(),"read Reduce");
+        result.fallback_cuts=counters_.fallback_cuts.load();
+        result.unresolved=counters_.unresolved.load();
+        result.scenario_cuts=counters_.scenario_cuts.load();
+        result.rays=counters_.rays.load();result.metric_stronger=counters_.metric_stronger.load();
+        result.warm_rounds=(is_full_method(config_.method)&&config_.root_mqm_warmup)?1:0;
+        result.warm_retained=static_cast<int>(root_cuts_.size());
+        if(result.status_code==CPXMIP_OPTIMAL_INFEAS)result.error="Unscaled MIP infeasibility";
+        if(!result.has_incumbent)return;
         const int n_arcs=static_cast<int>(instance_.arcs.size());
         const int n_scenarios=instance_.n_scenarios;
         result.solution_y.resize(static_cast<std::size_t>(n_arcs));
@@ -596,8 +673,19 @@ SolveResult MasterSolver::solve() {
                            layout_.y_begin+n_arcs-1),env.get(),"read post-solve y solution");
         check_cpx(CPXXgetx(env.get(),problem.get(),result.solution_z.data(),layout_.z_begin,
                            layout_.z_begin+n_scenarios-1),env.get(),"read post-solve z solution");
+        int used=0;
+        double cost=0;
+        const auto rounded=[](double v){
+            if(!std::isfinite(v)||v < -1e-6||v > 1+1e-6||std::abs(v-std::round(v))>1e-6)
+                throw std::runtime_error("Invalid final binary decision");
+            return static_cast<int>(std::round(v));
+        };
+        for(int a=0;a<n_arcs;++a)cost+=instance_.arcs[a].fixed_cost*rounded(result.solution_y[a]);
+        for(double z:result.solution_z)used+=rounded(z);
+        if(used>instance_.k_alpha || std::abs(cost-result.incumbent)>1e-5+1e-9*std::abs(cost))
+            result.error="Invalid rounded design cost or budget";
     };
-    if(config_.method==Method::def_benders){
+    if(config_.method==Method::def_benders||config_.method==Method::def){
         CplexEnv env;CplexProblem problem(env,"jcc_def_benders");
         build_deterministic_equivalent(env,problem,layout_);
         check_cpx(CPXXsetintparam(env.get(),CPXPARAM_Threads,config_.threads),env.get(),
@@ -612,7 +700,8 @@ SolveResult MasterSolver::solve() {
                   "CPXXsetdblparam(def_benders MIPGap)");
         check_cpx(CPXXsetdblparam(env.get(),CPXPARAM_MIP_Tolerances_AbsMIPGap,1e-6),env.get(),
                   "CPXXsetdblparam(def_benders AbsMIPGap)");
-        check_cpx(CPXXsetintparam(env.get(),CPXPARAM_Benders_Strategy,CPX_BENDERSSTRATEGY_FULL),env.get(),
+        tolerances(env);
+        if(config_.method==Method::def_benders)check_cpx(CPXXsetintparam(env.get(),CPXPARAM_Benders_Strategy,CPX_BENDERSSTRATEGY_FULL),env.get(),
                   "CPXXsetintparam(def_benders BendersStrategy)");
         if(config_.numerical_emphasis)
             check_cpx(CPXXsetintparam(env.get(),CPXPARAM_Emphasis_Numerical,1),env.get(),
@@ -638,45 +727,26 @@ SolveResult MasterSolver::solve() {
             result.gap_pct=100.0*std::max(0.0,result.incumbent-result.best_bound)/
                            std::max(1.0,std::abs(result.incumbent));
         capture_final_solution(result,env,problem);
+        if(!result.error.empty())result.status="uncertified";
         return result;
     }
-    if(config_.method==Method::def){
-        CplexEnv env;CplexProblem problem(env,"jcc_def");build_deterministic_equivalent(env,problem,layout_);
-        set_cplex_common_mip(env,config_.time_limit_s,config_.threads,false);
-        std::vector<int> integer_indices;for(int a=0;a<static_cast<int>(instance_.arcs.size());++a)integer_indices.push_back(a);
-        for(int s=0;s<instance_.n_scenarios;++s)integer_indices.push_back(static_cast<int>(instance_.arcs.size())+s);
-        std::vector<char> continuous(integer_indices.size(),'C');
-        check_cpx(CPXXchgctype(env.get(),problem.get(),static_cast<CPXDIM>(integer_indices.size()),integer_indices.data(),continuous.data()),env.get(),"DEQ relax integrality");
-        check_cpx(CPXXchgprobtype(env.get(),problem.get(),CPXPROB_LP),env.get(),"DEQ LP type");
-        const auto root_started=Clock::now();check_cpx(CPXXsetdblparam(env.get(),CPXPARAM_TimeLimit,std::min(10.0,config_.time_limit_s*0.1)),env.get(),"DEQ root LP limit");
-        check_cpx(CPXXlpopt(env.get(),problem.get()),env.get(),"DEQ root LP solve");bool root_has=false;const double root= get_objective(env.get(),problem.get(),root_has);
-        root_lp_base_=root_has?root:0.0;root_lp_final_=root_lp_base_;root_warm_s_=std::chrono::duration<double>(Clock::now()-root_started).count();
-        std::vector<char> binary(integer_indices.size(),'B');
-        check_cpx(CPXXchgctype(env.get(),problem.get(),static_cast<CPXDIM>(integer_indices.size()),integer_indices.data(),binary.data()),env.get(),"DEQ restore integrality");
-        check_cpx(CPXXchgprobtype(env.get(),problem.get(),CPXPROB_MILP),env.get(),"DEQ MIP type");
-        const double elapsed=std::chrono::duration<double>(Clock::now()-start).count();
-        check_cpx(CPXXsetdblparam(env.get(),CPXPARAM_TimeLimit,std::max(0.05,config_.time_limit_s-elapsed-1.0)),env.get(),"DEQ MIP limit");
-        const auto bc=Clock::now();check_cpx(CPXXmipopt(env.get(),problem.get()),env.get(),"DEQ CPXXmipopt");
-        const int stat=CPXXgetstat(env.get(),problem.get());SolveResult result;result.instance=instance_.name;result.method=to_string(config_.method);result.forcing_mode=to_string(config_.forcing);
-        result.root_lp_base=root_lp_base_;result.root_lp_final=root_lp_final_;result.root_warm_s=root_warm_s_;result.bc_time_s=std::chrono::duration<double>(Clock::now()-bc).count();
-        result.total_time_s=std::chrono::duration<double>(Clock::now()-start).count();result.status=status_label(env.get(),problem.get());
-        result.best_bound=get_best_bound(env.get(),problem.get());result.bc_nodes=static_cast<std::uint64_t>(std::max<CPXLONG>(0,CPXXgetnodecnt(env.get(),problem.get())));
-        result.has_incumbent=has_mip_incumbent_status(stat);
-        if(result.has_incumbent){bool has=false;result.incumbent=get_objective(env.get(),problem.get(),has);result.has_incumbent=has;}
-        measure_open_arcs(result,env.get(),problem.get(),static_cast<int>(instance_.arcs.size()));
-        if(result.has_incumbent)result.gap_pct=100.0*std::max(0.0,result.incumbent-result.best_bound)/std::max(1.0,std::abs(result.incumbent));
-        capture_final_solution(result,env,problem);
-        return result;
-    }
-
     const bool full=is_full_method(config_.method);
     if(full&&config_.root_mqm_warmup)root_mqm_warmup();
     else {
         CplexEnv root_env;root_lp_base_=solve_root_lp(root_env,{},std::min(20.0,config_.time_limit_s));root_lp_final_=root_lp_base_;root_warm_s_=0.0;
     }
+    if(config_.root_only){
+        SolveResult result;result.instance=instance_.name;result.method=to_string(config_.method);
+        CplexEnv info;
+        result.cplex_version=CPXXversion(info.get());
+        result.status="root_lp_only";result.root_lp_base=root_lp_base_;result.root_lp_final=root_lp_final_;
+        result.total_time_s=std::chrono::duration<double>(Clock::now()-start).count();
+        return result;
+    }
     CplexEnv env;CplexProblem problem(env,"jcc_master");build_master(env,problem,true,true,layout_);
     if(!root_cuts_.empty()){RowMatrix rows;for(const auto& cut:root_cuts_)rows.add(cut);rows.flush(env,problem);}
     set_cplex_common_mip(env,config_.time_limit_s,config_.threads,config_.threads>1);
+    tolerances(env);
     CallbackState callback;callback.owner=this;callback.env=env.get();callback.lp=problem.get();
     callback.y_begin=layout_.y_begin;callback.z_begin=layout_.z_begin;callback.xbar_begin=layout_.xbar_begin;callback.n_columns=layout_.n_columns;
     callback.use_truncation=config_.method==Method::luedtke_raw?false:config_.truncation;
@@ -705,7 +775,9 @@ SolveResult MasterSolver::solve() {
     result.flowmis_lp_calls=counters_.flowmis_calls.load();result.ray_pool_hits=counters_.ray_pool_hits.load();result.mincut_cuts=counters_.mincut_cuts.load();
     result.forcing_rows_added=counters_.forcing_rows_added.load();result.mqm_q_cuts=counters_.mqm_q_cuts.load();result.mqm_mix_cuts=counters_.mqm_mix_cuts.load();
     result.avg_flowmis_lp_ms=result.flowmis_lp_calls>0?static_cast<double>(counters_.total_flowmis_nanoseconds.load())/1e6/static_cast<double>(result.flowmis_lp_calls):0.0;
-    {std::lock_guard<std::mutex> lock(error_mutex_);result.error=error_;}
+    {std::lock_guard<std::mutex> lock(error_mutex_);
+        if(!error_.empty()){result.error=error_;result.status="callback_aborted";}}
+    if(!result.error.empty())result.status="uncertified";
     return result;
 }
 

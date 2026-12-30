@@ -26,7 +26,7 @@ public:
     FlowMISOracle(const FlowMISOracle&) = delete;
     FlowMISOracle& operator=(const FlowMISOracle&) = delete;
 
-    FlowMisResult solve(const double* y, std::size_t y_count, int scenario, double time_limit_s = 5.0);
+    FlowMisResult solve(const double* y, std::size_t y_count, int scenario, double time_limit_s = 5.0, bool single_scenario = false);
     int thread_count() const;
     const Instance& instance() const noexcept { return instance_; }
 
@@ -43,7 +43,6 @@ private:
     std::vector<int> capacity_rows_;
     std::vector<int> link_rows_;
     std::vector<double> dual_buffer_;
-    std::vector<double> primal_buffer_;
     std::vector<double> rhs_buffer_;
     std::vector<int> rhs_index_buffer_;
     void build_model();

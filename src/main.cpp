@@ -22,6 +22,7 @@ void print_usage() {
                  "       [--conditional-mean <0|1>] [--root-mqm-warmup <0|1>]\n"
                  "       [--prefix-lifting <0|1>] (default: 1)\n"
                  "       [--ray-pool <0|1>] [--truncation <0|1>] [--node-cuts <0|1>]\n"
+                 "       [--batch-cuts 0|1] [--two-term 0|1] [--plain-def 0|1] [--strict-gap 0|1] [--root-only 0|1]\n"
                  "       [--numerical-emphasis <0|1>] [--json-out <file.json>] [--dump-sol <file.json>]\n";
 }
 
@@ -55,12 +56,25 @@ int main(int argc,char** argv) {
             else if(arg=="--ray-pool")config.ray_pool=parse_bool_flag(next_value(arg),arg);
             else if(arg=="--truncation")config.truncation=parse_bool_flag(next_value(arg),arg);
             else if(arg=="--node-cuts")config.node_cuts=parse_bool_flag(next_value(arg),arg);
+            else if(arg=="--batch-cuts")config.batch_cuts=parse_bool_flag(next_value(arg),arg);
+            else if(arg=="--two-term")config.two_term=parse_bool_flag(next_value(arg),arg);
+            else if(arg=="--plain-def")config.plain_def=parse_bool_flag(next_value(arg),arg);
+            else if(arg=="--strict-gap")config.strict_gap=parse_bool_flag(next_value(arg),arg);
+            else if(arg=="--root-only")config.root_only=parse_bool_flag(next_value(arg),arg);
             else if(arg=="--numerical-emphasis")config.numerical_emphasis=parse_bool_flag(next_value(arg),arg);
             else if(arg=="--json-out")config.json_out=next_value(arg);
             else if(arg=="--dump-sol")config.dump_sol=next_value(arg);
             else throw std::invalid_argument("Unknown argument: "+arg);
         }
         if(!have_input||!have_method||!have_threads||!have_limit){print_usage();throw std::invalid_argument("--input, --method, --threads, and --timelimit are required");}
+        if(config.root_only && (config.method==jcc::Method::def || config.method==jcc::Method::def_benders || config.root_mqm_warmup))
+            throw std::invalid_argument("--root-only requires a decomposition and --root-mqm-warmup 0");
+        if(config.batch_cuts && config.method!=jcc::Method::wouda24)
+            throw std::invalid_argument("--batch-cuts requires wouda24");
+        if(config.plain_def && config.method!=jcc::Method::def && config.method!=jcc::Method::def_benders)
+            throw std::invalid_argument("--plain-def requires def or def_benders");
+        if(config.two_term && (!config.prefix_lifting || config.ray_pool))
+            throw std::invalid_argument("--two-term requires prefix lifting and no ray pool");
         if(config.threads!=1&&config.threads!=2&&config.threads!=4)throw std::invalid_argument("--threads only accepts 1, 2, or 4");
         if(config.relax_depth < -1||config.relax_depth>64)throw std::invalid_argument("--relax-depth must be -1 or in [0,64]");
         if(!std::isfinite(config.relax_violation_tolerance)||config.relax_violation_tolerance<=0.0||config.relax_violation_tolerance>1.0)
@@ -104,14 +118,14 @@ int main(int argc,char** argv) {
             std::cout << "json_out=" << config.json_out.string() << '\n';
             if(trace_lifetime)std::cerr<<"[JCC_LIFETIME] json.write.end\n";
         }
-        if(!config.dump_sol.empty()){
-            if(!result.has_incumbent||result.solution_y.empty()||result.solution_z.empty())
+        if(!config.dump_sol.empty() && result.has_incumbent){
+            if(result.solution_y.empty()||result.solution_z.empty())
                 throw std::runtime_error("Cannot dump a final solution without an incumbent vector");
             jcc::JsonWriter::write_solution(config.dump_sol,result);
             std::cout << "solution_dump=" << config.dump_sol.string() << '\n';
         }
         if(trace_lifetime)std::cerr<<"[JCC_LIFETIME] main.return\n";
-        return 0;
+        return result.error.empty()?0:3;
     } catch(const std::exception& ex) {
         std::cerr << "ERROR: " << ex.what() << '\n';
         return 2;

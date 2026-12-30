@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(jcc_mqm_cpp LANGUAGES CXX)
+enable_testing()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,6 +57,7 @@ add_executable(jcc_solver src/main.cpp)
 target_link_libraries(jcc_solver PRIVATE jcc_core)
 add_executable(jcc_tests tests/test_suite.cpp)
 target_link_libraries(jcc_tests PRIVATE jcc_core)
+add_test(NAME jcc_tests COMMAND jcc_tests)
 target_compile_definitions(jcc_tests PRIVATE JCC_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
 
 foreach(_target jcc_core jcc_solver jcc_tests)

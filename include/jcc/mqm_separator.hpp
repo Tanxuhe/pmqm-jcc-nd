@@ -37,7 +37,7 @@ void separate_from_ray(const RayData& ray, const double* y, std::size_t y_count,
                        const double* z, std::size_t z_count, int k_alpha,
                        bool use_truncation, bool is_candidate,
                        std::vector<CutRow>& out, SeparationStats* stats = nullptr,
-                       bool prefix_lifting = true);
+                       bool prefix_lifting = true, bool two_term = false);
 
 double cut_violation(const CutRow& cut, const double* y, std::size_t y_count,
                      const double* z, std::size_t z_count);

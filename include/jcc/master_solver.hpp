@@ -21,6 +21,8 @@
 namespace jcc {
 
 struct SolverCounters {
+    std::atomic<std::uint64_t> fallback_cuts{0}, unresolved{0}, scenario_cuts{0};
+    std::atomic<std::uint64_t> rays{0}, metric_stronger{0};
     std::atomic<std::uint64_t> flowmis_calls{0};
     std::atomic<std::uint64_t> ray_pool_hits{0};
     std::atomic<std::uint64_t> mincut_cuts{0};
@@ -104,7 +106,7 @@ private:
                                FlowMISOracle& oracle,int thread_id);
     bool process_ray(CPXCALLBACKCONTEXTptr context, CallbackState& state,
                      const RayData& ray, int scenario, const double* y, const double* z,
-                     bool candidate);
+                     bool candidate, const double* original = nullptr);
     bool check_graph_connectivity(CPXCALLBACKCONTEXTptr context,CallbackState& state,
                                   const double* y,bool reject_candidate,int thread_id);
     void build_master(CplexEnv& env, CplexProblem& problem, bool binary,

@@ -1,15 +1,7 @@
 """Official Canad .dow parsing and reproducible correlated lognormal scenarios."""
 from __future__ import annotations
 
-import sys as _sys
-from pathlib import Path as _Path
-_REPO_ROOT = _Path(__file__).resolve().parents[2]
-for _entry in (_REPO_ROOT, _REPO_ROOT / "scripts" / "export", _REPO_ROOT / "scripts" / "experiments", _REPO_ROOT / "scripts" / "analysis", _REPO_ROOT / "scripts" / "audit"):
-    if str(_entry) not in _sys.path:
-        _sys.path.insert(0, str(_entry))
-
 from dataclasses import dataclass
-import json
 from pathlib import Path
 
 import numpy as np
@@ -89,15 +81,3 @@ def scenarios(inst: Instance, count: int, seed: int = 42, rho: float = .5, cv: f
     demand=d0[None,:]*np.exp(mu+sigma*z_corr)
     return {"instance":inst.name,"n_scenarios":count,"seed":seed,"rho":rho,"cv":cv,
             "demand":demand.tolist()}
-
-
-def load_or_generate(inst: Instance, count: int, data_dir: Path) -> dict:
-    folder=Path(data_dir)/"scenarios";folder.mkdir(parents=True,exist_ok=True)
-    path=folder/f"{Path(inst.name).stem}_S{count}_seed42_cv025_rho05.json"
-    if path.exists():
-        payload=json.loads(path.read_text(encoding="utf-8"))
-    else:
-        payload=scenarios(inst,count)
-        path.write_text(json.dumps(payload,indent=2),encoding="utf-8")
-    assert payload["instance"]==inst.name and payload["n_scenarios"]==count
-    return payload
